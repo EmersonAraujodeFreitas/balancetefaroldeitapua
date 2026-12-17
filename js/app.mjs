@@ -1293,7 +1293,77 @@ const grupoForn = (f) => (/^(Logoserv Recursos Humanos|Logo Gerência de Cobran�
 const doContrato = (c, forn) => forn === c.forn || grupoForn(forn) === grupoForn(c.forn);
 // lançamentos da mensalidade: pelo filtro de texto informado ou, sem filtro, pelo histórico que se repete com o valor do contrato
 const ehMensal = (c, d) => c.filtro ? normTxt(d.desc).includes(normTxt(c.filtro).trim()) : c.itemAuto ? d.item === c.itemAuto : true;
-const lancDoContrato = (c, b, dentro = true) => b.despesas.filter((d) => doContrato(c, d.forn) && ehMensal(c, d) === dentro);
+// ---- contratos da mesma empresa: cada pagamento é dividido entre os contratos que ele quita
+const irmaosCt = (c) => !c.id || !(c.valor > 0) || c.filtro || c.natureza === "receita" ? [] : (S.contratos || []).filter((x) => x.id !== c.id && x.natureza !== "receita" && !x.filtro && (x.valor || 0) > 0 && doContrato(x, c.forn));
+const apelidoCt = (c) => { const o = String(c.objeto || "").replace(/\s*valor d[aeo].*$/i, "").trim(); return o ? o.slice(0, 40) : c.tipo || `contrato de ${brl(c.valor)}`; };
+const ativoNoMes = (x, mes) => (!ctIniMes(x) || mes >= ctIniMes(x)) && (!fimContrato(x) || mes <= fimContrato(x).slice(0, 7));
+let RAT_CACHE = { k: "", m: null };
+function rateioGrupo(c) {
+  const grupo = [c, ...irmaosCt(c)].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const k = `${S.todos.length}|${S.todos.at(-1)?.mes}|${grupo.map((x) => `${x.id}:${x.valor}:${x.inicio}:${x.fim}:${x.objeto}`).join(";")}`;
+  if (RAT_CACHE.k === k) return RAT_CACHE.m;
+  // palavras que só aparecem no objeto de um dos contratos (ex.: "IP", "100MB", "fibra")
+  const pal = (x) => new Set(normTxt(x.objeto || "").split(/[^a-z0-9]+/).filter((w) => w.length >= 2 && !/^(de|da|do|das|dos|e|o|a|em|para|com|valor|mensal|servico|servicos|contrato|internet|link|plano)$/.test(w)));
+  const P = new Map(grupo.map((x) => [x.id, pal(x)])), unicas = new Map(grupo.map((x) => [x.id, [...P.get(x.id)].filter((w) => grupo.every((y) => y === x || !P.get(y.id).has(w)))]));
+  const m = new Map();
+  for (const b of S.todos) for (const d of b.despesas) {
+    if (!doContrato(c, d.forn)) continue;
+    const mes = refIso(d.ref) || b.mes;
+    let at = grupo.filter((x) => ativoNoMes(x, mes)); if (!at.length) at = grupo.filter((x) => ativoNoMes(x, b.mes)); if (!at.length) at = grupo;
+    const txt = ` ${normTxt(`${d.desc} ${d.det} ${d.item}`)} `, porPal = at.filter((x) => unicas.get(x.id).some((w) => txt.includes(` ${w} `) || txt.includes(` ${w}`)));
+    const partes = new Map(), qtd = new Map(); let como = "";
+    if (porPal.length === 1) { partes.set(porPal[0].id, d.v); como = `pela descrição (“${unicas.get(porPal[0].id).find((w) => txt.includes(w))}”)`; }
+    else {
+      // combinação de mensalidades que explica o valor (ex.: 3 × 950 + 2 × 200 = 3.250, mais encargos)
+      let best = null; const N = at.length <= 2 ? 8 : 4, cnt = at.map(() => 0);
+      const rec = (i) => { if (i === at.length) { const n = cnt.reduce((a, b2) => a + b2, 0); if (!n) return; const t = at.reduce((s2, x, j) => s2 + cnt[j] * x.valor, 0), e = (d.v - t) / d.v;
+          if (e >= -0.01 && e <= 0.05 && (!best || Math.abs(e) < Math.abs(best.e) - 0.002 || (Math.abs(Math.abs(e) - Math.abs(best.e)) <= 0.002 && n < best.n))) best = { e, n, c: [...cnt], t }; return; }
+        for (let q = 0; q <= N; q++) { cnt[i] = q; rec(i + 1); } cnt[i] = 0; };
+      rec(0);
+      if (best) { at.forEach((x, j) => { if (best.c[j]) { partes.set(x.id, r2(d.v * best.c[j] * x.valor / best.t)); qtd.set(x.id, best.c[j]); } }); como = at.map((x, j) => best.c[j] ? `${best.c[j]} × ${brl(x.valor)} (${apelidoCt(x)})` : "").filter(Boolean).join(" + ") + (d.v - best.t > 0.009 ? ` + ${brl(d.v - best.t)} de encargos rateados` : ""); }
+      else { const tot = at.reduce((s2, x) => s2 + x.valor, 0); at.forEach((x) => partes.set(x.id, r2(d.v * x.valor / tot))); como = `proporcional aos valores dos contratos (${at.map((x) => brl(x.valor)).join(" e ")}), sem combinação exata`; }
+    }
+    m.set(d, { partes, qtd, mes, como, total: d.v, n: partes.size });
+  }
+  RAT_CACHE = { k, m }; return m;
+}
+// quadro conjunto dos contratos da mesma empresa, mês a mês pela data de pagamento
+function blocoMesmaEmpresa(c) {
+  const irm = irmaosCt(c); if (!irm.length) return "";
+  const grupo = [c, ...irm], rat = rateioGrupo(c), ini = grupo.map(ctIniMes).filter(Boolean).sort()[0] || S.todos[0]?.mes;
+  const linhas = S.todos.filter((b) => !ini || b.mes >= ini).map((b) => {
+    const devs = grupo.map((x) => ativoNoMes(x, b.mes) ? devidoNoMes(x, b.mes) : 0);
+    const ds = b.despesas.filter((d) => rat.has(d) && grupo.some((x) => ehMensal(x, d)));
+    const pagos = grupo.map((x) => r2(ds.reduce((s2, d) => s2 + (rat.get(d).partes.get(x.id) || 0), 0)));
+    const dev = r2(devs.reduce((a, b2) => a + b2, 0)), pg = r2(ds.reduce((s2, d) => s2 + d.v, 0));
+    return { mes: b.mes, devs, pagos, dev, pg, dif: r2(pg - dev), div: ds.filter((d) => rat.get(d).n > 1) };
+  });
+  const tot = (f) => r2(linhas.reduce((s2, l) => s2 + f(l), 0)), tDev = tot((l) => l.dev), tPg = tot((l) => l.pg), dif = r2(tPg - tDev);
+  const semPg = grupo.map((x, j) => linhas.filter((l) => l.devs[j] > 0 && !l.pagos[j]).map((l) => rotCurto(l.mes))).map((ms, j) => ms.length ? `${apelidoCt(grupo[j])}: sem pagamento em ${ms.join(", ")}` : "").filter(Boolean);
+  const divs = linhas.flatMap((l) => l.div.map((d) => `${rotCurto(l.mes)}: boleto de ${brl(d.v)} = ${rat.get(d).como}`));
+  return `<section class="mesma-emp"><div class="cab-secao"><span class="eyebrow">Mesma empresa</span><h3>${grupo.length} contratos com ${esc(c.forn)}: comparação conjunta com os balancetes</h3></div>
+    <p class="small">Os balancetes lançam os pagamentos da empresa sem dizer a qual contrato pertencem. Por isso o site soma os contratos e confere o total pago no mês. Cada pagamento vai para o contrato cujo valor ele quita${divs.length ? "; os que quitam mais de um mês ou mais de um contrato são divididos pela combinação de mensalidades que explica o valor" : ""}.</p>
+    <div class="placar"><div><small>Devido somando os ${grupo.length} contratos</small><b>${brl(tDev)}</b><span>${grupo.map((x) => `${apelidoCt(x)} ${brl(x.valor)}`).join(" + ")}</span></div>
+      <div><small>Pago à empresa</small><b>${brl(tPg)}</b><span>mensalidades nos balancetes</span></div>
+      <div class="${Math.abs(dif) > Math.max(1, tDev * 0.02) ? "neg" : "pos"}"><small>Diferença no conjunto</small><b>${sinal(dif)}</b><span>${dif < -1 ? "pago a menos que o devido" : dif > 1 ? "pago a mais que o devido" : "confere"}</span></div></div>
+    <div class="tabela"><table><thead><tr><th>Mês do pagamento</th>${grupo.map((x) => `<th class="n">${esc(apelidoCt(x))}<br><small>devido / pago</small></th>`).join("")}<th class="n">Devido total</th><th class="n">Pago total</th><th class="n">Diferença</th></tr></thead><tbody>
+    ${linhas.map((l) => `<tr><td>${rotCurto(l.mes)}</td>${grupo.map((x, j) => `<td class="n">${brl(l.devs[j])} / ${l.pagos[j] ? brl(l.pagos[j]) : "—"}</td>`).join("")}<td class="n">${brl(l.dev)}</td><td class="n">${brl(l.pg)}</td><td class="n ${Math.abs(l.dif) > Math.max(1, l.dev * 0.02) ? "neg" : ""}">${Math.abs(l.dif) < 0.01 ? "ok" : sinal(l.dif)}</td></tr>`).join("")}
+    <tr class="tot"><td>Total</td>${grupo.map((x, j) => `<td class="n">${brl(tot((l) => l.devs[j]))} / ${brl(tot((l) => l.pagos[j]))}</td>`).join("")}<td class="n">${brl(tDev)}</td><td class="n">${brl(tPg)}</td><td class="n">${sinal(dif)}</td></tr></tbody></table></div>
+    ${divs.length || semPg.length ? `<ul class="small">${divs.map((t) => `<li>${esc(t)}</li>`).join("")}${semPg.map((t) => `<li>${esc(t)}: confirmar se a empresa cobrou esse serviço nesses meses ou se ele vem embutido em outro boleto.</li>`).join("")}</ul>` : ""}
+  </section>`;
+}
+// parte de cada lançamento que cabe ao contrato (o lançamento inteiro, se a empresa só tem esse contrato)
+// um boleto que quita várias mensalidades do mesmo contrato vira uma parte por competência, terminando na informada
+function partesDoCt(c, d) {
+  if (!irmaosCt(c).length) return [d];
+  const r = rateioGrupo(c).get(d); if (!r) return [d];
+  const v = r.partes.get(c.id); if (!v) return [];
+  const q = r.qtd.get(c.id) || 1;
+  if (q > 1) { const meses = Array.from({ length: q }, (_, k) => mesMais(r.mes, k - q + 1)), vq = r2(v / q);
+    return meses.map((m, k) => ({ ...d, v: k === q - 1 ? r2(v - vq * (q - 1)) : vq, ref: `${m.slice(5, 7)}/${m.slice(0, 4)}`, vOrig: d.v, divCt: r.como, multi: `${q} mensalidades (${rotCurto(meses[0])} a ${rotCurto(meses.at(-1))})` })); }
+  return [r.n > 1 || v !== d.v ? { ...d, v, vOrig: d.v, divCt: r.como } : { ...d, divCt: r.como, so: true }];
+}
+const lancDoContrato = (c, b, dentro = true) => b.despesas.filter((d) => doContrato(c, d.forn) && ehMensal(c, d) === dentro).flatMap((d) => partesDoCt(c, d));
 const ehParcela = (d) => /parcela\s*\d+\s*\/\s*\d+/i.test(`${d.det} ${d.desc}`);
 // histórico da mensalidade: o que se repete na maioria dos meses (parcelas de compras não contam), com valor mais perto do contrato
 function itensRecorrentes(forn) {
@@ -1402,6 +1472,7 @@ function cartaoContrato({ c, meses, ult, venceEm, fim, divs, totDev, totPago, di
     <div class="ct-topo"><span class="eyebrow">${esc(c.tipo || "Contrato")}${c.numero ? ` · nº ${esc(c.numero)}` : ""}</span><span class="ct-est ${est[0]}">${esc(est[1])}</span></div>
     <h3>${esc(c.forn)}</h3>
     <p class="ct-obj">${esc(c.objeto || "")}</p>
+    ${irmaosCt(c).length ? `<p class="ct-irm mini">Mesma empresa de ${irmaosCt(c).map((x) => `“${esc(apelidoCt(x))}”`).join(", ")}: pagamentos divididos entre os contratos</p>` : ""}
     <div class="ct-valor"><b>${(c.modalidade && c.modalidade !== "mensal") || (!c.valor && c.valorRegra) ? esc(descreverValor(c)) : brl(c.valor)}</b>${(!c.modalidade || c.modalidade === "mensal") && (c.valor || !c.valorRegra) ? `<span>/mês${rec ? " a receber" : ""}</span>` : ""}${c.diaVenc ? `<span class="mini"> · vence dia ${c.diaVenc}</span>` : ""}</div>
     <div class="ct-vig"><div class="ct-vig-txt"><span>${ini ? dataBR(ini) : "início não informado"}</span><span>${fim ? dataBR(fim) : c.indeterminado ? "prazo indeterminado" : "sem fim"}</span></div>
       ${prog !== null ? `<div class="ct-barra"><span style="width:${prog * 100}%"></span></div>` : ""}
@@ -1470,7 +1541,7 @@ function citaFornecedor(texto, c, ds) {
 function explicarContrato(c0) {
   const c = ctEf(c0), an = analisarContrato(c0), tolP = (c.tol ?? 2) / 100, ini = ctIniMes(c), ultBal = S.todos.at(-1)?.mes;
   const meses = an.meses.map((m) => m.mes), setM = new Set(meses);
-  const L = S.todos.flatMap((b) => b.despesas.map((d, i) => ({ ...d, id: `${b.mes}#${i}`, mesBal: b.mes, compBal: refIso(d.ref) || b.mes })).filter((d) => doContrato(c, d.forn)))
+  const L = S.todos.flatMap((b) => b.despesas.flatMap((d, i) => !doContrato(c, d.forn) ? [] : partesDoCt(c, d).map((x, k) => ({ ...x, id: `${b.mes}#${i}${k ? `.${k}` : ""}`, mesBal: b.mes, compBal: refIso(x.ref) || b.mes }))))
     .filter((d) => !ini || d.mesBal >= ini || d.compBal >= ini);
   const mens = L.filter((d) => ehMensal(c, d)), avs = L.filter((d) => !ehMensal(c, d));
   const porNF = {}; for (const d of L) if (/^\d{3,}(?:\/\d+)?$/.test(String(d.nf || "").trim())) (porNF[String(d.nf).trim()] ||= []).push(d);
@@ -2095,7 +2166,7 @@ function painelMes(E, l) {
   ];
   const reg = l.reg || {}, k = `ctm:${c.id}:${l.mes}`;
   const nfCard = (d) => `<li class="pg-card${d.ret ? " ret" : ""}"><div><b>${d.ret ? `Retenção ${esc((d.item || "").toLowerCase())}` : /^\d/.test(d.nf || "") ? `NF ${esc(d.nf)}` : esc(d.nf || "s/n")}</b><span>${brl(d.v)}</span></div>
-    <small>${d.ret ? `guia à Receita sobre a NF ${esc(d.nfAlvo)}${d.rateio ? ` (rateio de ${brl(d.vTotal)})` : ""}` : esc((d.item || "").toLowerCase())} · pago em ${esc(d.baixa)} · balancete ${rotCurto(d.mesBal)}${!d.ret && d.compBal !== l.mes ? ` · <i>informada ${rotCurto(d.compBal)}</i>` : ""}</small>${d.det && !d.ret ? `<small>${esc(d.det)}</small>` : ""}</li>`;
+    <small>${d.ret ? `guia à Receita sobre a NF ${esc(d.nfAlvo)}${d.rateio ? ` (rateio de ${brl(d.vTotal)})` : ""}` : esc((d.item || "").toLowerCase())} · pago em ${esc(d.baixa)} · balancete ${rotCurto(d.mesBal)}${!d.ret && d.compBal !== l.mes ? ` · <i>informada ${rotCurto(d.compBal)}</i>` : ""}${d.divCt && !d.ret ? `<br><i>${d.so ? `Pagamento atribuído a este contrato ${esc(d.divCt.startsWith("pela") ? d.divCt : `pelo valor: ${d.divCt}`)}.` : `Parte deste contrato no boleto de ${brl(d.vOrig)}, dividido entre os contratos da empresa: ${esc(d.divCt)}.${d.multi ? ` Este contrato tem ${esc(d.multi)} nesse boleto.` : ""}`}</i>` : ""}</small>${d.det && !d.ret ? `<small>${esc(d.det)}</small>` : ""}</li>`;
   const lista = (arr, cls) => arr.length ? `<ul class="expl ${cls || ""}">${arr.map((x) => `<li class="e-${x.tipo}">${esc(x.txt)}</li>`).join("")}</ul>` : "";
   return `<div class="mes-painel ${ST_CT[l.st][1]}" id="ctMesPainel">
     <div class="mp-cab"><button type="button" class="mp-nav" data-ct-mes="${ant ? ant.mes : ""}" ${ant ? "" : "disabled"} aria-label="Mês anterior">‹</button>
@@ -2163,6 +2234,7 @@ function fichaContrato(c0) {
     </div>
     <div class="comp-barra" role="img" aria-label="Composição do total pago">${partes.map((p) => `<span style="flex:${p[1] / totComp};background:${p[2]}" data-tip="${esc(`${p[0]}: ${brl(p[1])} (${pct(p[1] / totComp)})`)}"></span>`).join("")}</div>
     <div class="legenda comp-leg">${partes.map((p) => `<span><i style="background:${p[2]}"></i>${p[0]} <b>${brl(p[1])}</b></span>`).join("")}</div>
+    ${blocoMesmaEmpresa(c0)}
 
     <section class="conc">
       <div class="conc-cab"><div class="cab-secao"><span class="eyebrow">Conciliação</span><h3>Mês a mês: clique num mês para ver a explicação</h3></div>${modos}</div>
