@@ -1344,30 +1344,45 @@ function rateioGrupo(c) {
 // quadro conjunto dos contratos da mesma empresa, mês a mês pela data de pagamento
 function blocoMesmaEmpresa(c) {
   const irm = irmaosCt(c); if (!irm.length) return "";
-  const grupo = [c, ...irm], rat = rateioGrupo(c), ini = grupo.map(ctIniMes).filter(Boolean).sort()[0] || S.todos[0]?.mes;
-  const linhas = S.todos.filter((b) => !ini || b.mes >= ini).map((b) => {
-    const devs = grupo.map((x) => ativoNoMes(x, b.mes) ? devidoNoMes(x, b.mes) : 0);
-    const ds = b.despesas.filter((d) => rat.has(d) && grupo.some((x) => ehMensal(x, d)));
-    const pagos = grupo.map((x) => r2(ds.reduce((s2, d) => s2 + (rat.get(d).partes.get(x.id) || 0), 0)));
-    const dev = r2(devs.reduce((a, b2) => a + b2, 0)), pg = r2(ds.reduce((s2, d) => s2 + d.v, 0));
-    return { mes: b.mes, devs, pagos, dev, pg, dif: r2(pg - dev), div: ds.filter((d) => rat.get(d).n > 1) };
+  const grupo = [c, ...irm], rat = rateioGrupo(c), ini = grupo.map(ctIniMes).filter(Boolean).sort()[0] || S.todos[0]?.mes, ultB = S.todos.at(-1)?.mes;
+  // cada parte de pagamento na sua competência (mês de referência), guardando o mês em que foi paga
+  const partes = grupo.map((x) => S.todos.flatMap((b) => lancDoContrato(x, b).map((d) => ({ ...d, comp: refIso(d.ref) || b.mes, pagoEm: b.mes }))));
+  const meses = [...new Set([...S.todos.map((b) => b.mes), ...partes.flat().map((d) => d.comp)])].filter((m) => !ini || m >= ini).sort();
+  const atraso = (d) => difMeses(d.comp, d.pagoEm); // 0 ou 1 = normal (paga no mês ou no seguinte)
+  const linhas = meses.map((m) => {
+    const cel = grupo.map((x, j) => { const ps = partes[j].filter((d) => d.comp === m), dev = ativoNoMes(x, m) ? devidoNoMes(x, m) : 0;
+      return { dev, pg: r2(ps.reduce((s2, d) => s2 + d.v, 0)), em: [...new Set(ps.map((d) => d.pagoEm))], tarde: ps.some((d) => atraso(d) >= 2), antes: ps.some((d) => atraso(d) < 0) }; });
+    const dev = r2(cel.reduce((a, x) => a + x.dev, 0)), pg = r2(cel.reduce((a, x) => a + x.pg, 0));
+    return { mes: m, cel, dev, pg, dif: r2(pg - dev) };
   });
   const tot = (f) => r2(linhas.reduce((s2, l) => s2 + f(l), 0)), tDev = tot((l) => l.dev), tPg = tot((l) => l.pg), dif = r2(tPg - tDev);
-  // competências sem mensalidade, contando a competência de cada parte (um boleto pode quitar meses atrasados)
-  const ultMesB = S.todos.at(-1)?.mes;
-  const semPg = grupo.map((x) => { const cob = new Set(S.todos.flatMap((b) => lancDoContrato(x, b).map((d) => refIso(d.ref) || b.mes)));
-    return S.todos.map((b) => b.mes).filter((m) => m !== ultMesB && ativoNoMes(x, m) && devidoNoMes(x, m) > 0 && !cob.has(m)).map(rotCurto); })
-    .map((ms, j) => ms.length ? `${apelidoCt(grupo[j])}: competência(s) sem mensalidade identificada: ${ms.join(", ")}` : "").filter(Boolean);
-  const divs = linhas.flatMap((l) => l.div.map((d) => `${rotCurto(l.mes)}: boleto de ${brl(d.v)} = ${rat.get(d).como}`));
+  const divs = [...rat.entries()].filter(([, r]) => r.n > 1 || [...r.qtd.values()].some((q) => q > 1)).map(([d, r]) => `Boleto de ${brl(d.v)} pago em ${esc(d.baixa || "")}: ${esc(r.como)}`);
+  const tardes = [], antes = [], faltas = [];
+  grupo.forEach((x, j) => {
+    const nome = apelidoCt(x);
+    const t = partes[j].filter((d) => atraso(d) >= 2), a = partes[j].filter((d) => atraso(d) < 0);
+    const grp = (arr) => { const g = {}; for (const d of arr) (g[d.pagoEm] ||= []).push(d.comp); return Object.entries(g).map(([pm, cs]) => [pm, [...new Set(cs)].sort()]); };
+    for (const [pm, cs] of grp(t)) tardes.push(`${nome}: ${cs.map(rotCurto).join(", ")} ${cs.length > 1 ? "pagas" : "paga"} só em ${rotCurto(pm)} (${difMeses(cs[0], pm)} ${difMeses(cs[0], pm) > 1 ? "meses" : "mês"} depois)`);
+    for (const [pm, cs] of grp(a)) antes.push(`${nome}: ${cs.map(rotCurto).join(", ")} ${cs.length > 1 ? "pagas" : "paga"} antes, em ${rotCurto(pm)}`);
+    const sem = linhas.filter((l) => l.cel[j].dev > 0 && !l.cel[j].pg && l.mes < (ultB || "9")).map((l) => rotCurto(l.mes));
+    if (sem.length) faltas.push(`${nome}: ${sem.join(", ")} sem mensalidade identificada em nenhum balancete`);
+  });
+  const celHTML = (x) => `<td class="n">${brl(x.dev)} / ${x.pg ? brl(x.pg) : "—"}${x.em.length ? `<br><small class="${x.tarde ? "neg" : x.antes ? "aviso" : "muted"}">pago em ${x.em.map(rotCurto).join(", ")}${x.tarde ? " · atrasado" : x.antes ? " · adiantado" : ""}</small>` : x.dev ? `<br><small class="neg">não pago</small>` : ""}</td>`;
   return `<section class="mesma-emp"><div class="cab-secao"><span class="eyebrow">Mesma empresa</span><h3>${grupo.length} contratos com ${esc(c.forn)}: comparação conjunta com os balancetes</h3></div>
-    <p class="small">Os balancetes lançam os pagamentos da empresa sem dizer a qual contrato pertencem. Por isso o site soma os contratos e confere o total pago no mês. Cada pagamento vai para o contrato cujo valor ele quita${divs.length ? "; os que quitam mais de um mês ou mais de um contrato são divididos pela combinação de mensalidades que explica o valor" : ""}.</p>
-    <div class="placar"><div><small>Devido somando os ${grupo.length} contratos</small><b>${brl(tDev)}</b><span>${grupo.map((x) => `${apelidoCt(x)} ${brl(x.valor)}`).join(" + ")}</span></div>
+    <p class="small">Os balancetes lançam os pagamentos da empresa sem dizer a qual contrato pertencem. O site divide cada pagamento entre os contratos pelo valor e coloca cada parte no <b>mês de referência</b> (a competência), mostrando em que mês ela foi paga. Assim aparecem os meses pagos atrasados, adiantados ou ainda não pagos.</p>
+    <div class="placar"><div><small>Devido somando os ${grupo.length} contratos</small><b>${brl(tDev)}</b><span>${grupo.map((x) => `${esc(apelidoCt(x))} ${brl(x.valor)}`).join(" + ")}</span></div>
       <div><small>Pago à empresa</small><b>${brl(tPg)}</b><span>mensalidades nos balancetes</span></div>
       <div class="${Math.abs(dif) > Math.max(1, tDev * 0.02) ? "neg" : "pos"}"><small>Diferença no conjunto</small><b>${sinal(dif)}</b><span>${dif < -1 ? "pago a menos que o devido" : dif > 1 ? "pago a mais que o devido" : "confere"}</span></div></div>
-    <div class="tabela"><table><thead><tr><th>Mês do pagamento</th>${grupo.map((x) => `<th class="n">${esc(apelidoCt(x))}<br><small>devido / pago</small></th>`).join("")}<th class="n">Devido total</th><th class="n">Pago total</th><th class="n">Diferença</th></tr></thead><tbody>
-    ${linhas.map((l) => `<tr><td>${rotCurto(l.mes)}</td>${grupo.map((x, j) => `<td class="n">${brl(l.devs[j])} / ${l.pagos[j] ? brl(l.pagos[j]) : "—"}</td>`).join("")}<td class="n">${brl(l.dev)}</td><td class="n">${brl(l.pg)}</td><td class="n ${Math.abs(l.dif) > Math.max(1, l.dev * 0.02) ? "neg" : ""}">${Math.abs(l.dif) < 0.01 ? "ok" : sinal(l.dif)}</td></tr>`).join("")}
-    <tr class="tot"><td>Total</td>${grupo.map((x, j) => `<td class="n">${brl(tot((l) => l.devs[j]))} / ${brl(tot((l) => l.pagos[j]))}</td>`).join("")}<td class="n">${brl(tDev)}</td><td class="n">${brl(tPg)}</td><td class="n">${sinal(dif)}</td></tr></tbody></table></div>
-    ${divs.length || semPg.length ? `<ul class="small">${divs.map((t) => `<li>${esc(t)}</li>`).join("")}${semPg.map((t) => `<li>${esc(t)}: confirmar se a empresa cobrou esse serviço nesses meses ou se ele vem embutido em outro boleto.</li>`).join("")}</ul>` : ""}
+    <div class="tabela"><table><thead><tr><th>Mês de referência</th>${grupo.map((x) => `<th class="n">${esc(apelidoCt(x))}<br><small>devido / pago</small></th>`).join("")}<th class="n">Devido total</th><th class="n">Pago total</th><th class="n">Diferença</th></tr></thead><tbody>
+    ${linhas.map((l) => `<tr><td>${rotCurto(l.mes)}${l.mes === ultB ? "<br><small class=\"muted\">último balancete</small>" : ""}</td>${l.cel.map(celHTML).join("")}<td class="n">${brl(l.dev)}</td><td class="n">${brl(l.pg)}</td><td class="n ${Math.abs(l.dif) > Math.max(1, l.dev * 0.02) ? "neg" : ""}">${Math.abs(l.dif) < 0.01 ? "ok" : sinal(l.dif)}</td></tr>`).join("")}
+    <tr class="tot"><td>Total</td>${grupo.map((x, j) => `<td class="n">${brl(tot((l) => l.cel[j].dev))} / ${brl(tot((l) => l.cel[j].pg))}</td>`).join("")}<td class="n">${brl(tDev)}</td><td class="n">${brl(tPg)}</td><td class="n">${sinal(dif)}</td></tr></tbody></table></div>
+    <div class="me-leitura">
+      ${tardes.length ? `<p><b>Pagos com atraso</b> (2 meses ou mais depois da referência):</p><ul class="small">${tardes.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
+      ${antes.length ? `<p><b>Pagos antes do mês de referência:</b></p><ul class="small">${antes.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
+      ${faltas.length ? `<p><b>Ainda sem pagamento:</b></p><ul class="small">${faltas.map((t) => `<li>${esc(t)}. Confirmar se a empresa cobrou esse serviço ou se está em aberto.</li>`).join("")}</ul>` : ""}
+      ${divs.length ? `<p><b>Boletos divididos entre os contratos:</b></p><ul class="small">${divs.map((t) => `<li>${t}</li>`).join("")}</ul>` : ""}
+      ${!tardes.length && !antes.length && !faltas.length ? `<p class="small">Todas as competências foram pagas no mês ou no mês seguinte.</p>` : ""}
+    </div>
   </section>`;
 }
 // parte de cada lançamento que cabe ao contrato (o lançamento inteiro, se a empresa só tem esse contrato)
