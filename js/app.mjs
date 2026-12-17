@@ -44,7 +44,8 @@ async function mostrarPacote() {
   try { S.pacote = await lerPacote(S.pacoteCod); } catch { el.hidden = false; $("#bannerPacoteTxt").textContent = "O link de atualização está incompleto ou corrompido."; $("#pacoteAplicar").hidden = true; return; }
   S.pacoteMostrado = true; $("#pacoteAplicar").hidden = false;
   const pc = S.pacote, ex = (pc.contratos || []).filter((x) => (S.contratos || []).some((c) => doContrato(c, x.forn))).length;
-  $("#bannerPacoteTxt").textContent = `Atualização preparada em ${dataBR(pc.gerado)}: ${pc.contratos.length} contrato(s) (${ex} já cadastrado(s) serão atualizados, ${pc.contratos.length - ex} novo(s))${(pc.agenda || []).filter((a) => !a.removido).length ? `, ${pc.agenda.filter((a) => !a.removido).length} assembleia(s) para a agenda` : ""} e ${pc.analise.length} trecho(s) da análise. Nada muda até você clicar em aplicar.`;
+  const nC = (pc.contratos || []).length;
+  $("#bannerPacoteTxt").textContent = `Atualização preparada em ${dataBR(pc.gerado)}: ${[nC ? `${nC} contrato(s) (${ex} já cadastrado(s) serão atualizados, ${nC - ex} novo(s))` : "", (pc.respostas || []).length ? `análise cruzada para ${pc.respostas.length} alerta(s)` : ""].filter(Boolean).join(", ")}${(pc.agenda || []).filter((a) => !a.removido).length ? `, ${pc.agenda.filter((a) => !a.removido).length} assembleia(s) para a agenda` : ""}${(pc.analise || []).length ? ` e ${pc.analise.length} trecho(s) da análise` : ""}. Nada muda até você clicar em aplicar.`;
   el.hidden = false;
 }
 async function aplicarPacote() {
@@ -63,6 +64,18 @@ async function aplicarPacote() {
   for (const a of pc.agenda || []) if (a.id && a.id.startsWith("ag:") && a.removido) { if (S.acomp[a.id] && !S.acomp[a.id].removido) { S.acomp[a.id] = { ...S.acomp[a.id], removido: true, ts: new Date().toISOString() }; novosAg++; } }
   else if (a.id && a.id.startsWith("ag:") && (!S.acomp[a.id] || S.acomp[a.id].removido)) { S.acomp[a.id] = { ...a, id: undefined, por: nomeUsuario(), ts: new Date().toISOString() }; delete S.acomp[a.id].id; novosAg++; }
   if (novosAg) { ls.set(LS_ACOMP, S.acomp); agendarSync(); }
+  let nResp = 0; const hojeR = hojeISO();
+  for (const r of pc.respostas || []) {
+    if (!r.chave || !r.analise) continue;
+    const at = S.acomp[r.chave] || {}, novo = { ...at, analise: r.analise, analiseEm: pc.gerado || hojeR, ts: new Date().toISOString(), por: nomeUsuario() };
+    if (r.titulo && !at.snap) novo.snap = { titulo: r.titulo, tipo: r.tipo || "", sev: r.sev || "", mes: r.mes || "" };
+    if (!(at.resposta || "").trim()) novo.resposta = `Análise cruzada dos documentos (${dataBR(pc.gerado || hojeR)}): ${r.analise}`;
+    const aberto = !at.status || at.status === "pendente" || at.status === "questionado";
+    if (r.status && aberto && r.status !== "pendente") { novo.status = r.status; if (r.status === "respondido" && !at.respondidoEm) novo.respondidoEm = hojeR; }
+    novo.hist = [...(at.hist || []), { ts: novo.ts, txt: `análise cruzada anexada${novo.status !== at.status ? ` e marcado como ${SITUACOES[novo.status] || novo.status}` : ""}`, por: nomeUsuario() }].slice(-60);
+    S.acomp[r.chave] = novo; nResp++;
+  }
+  if (nResp) { ls.set(LS_ACOMP, S.acomp); agendarSync(); }
   let html = $("#analiseCurada").innerHTML, trocas = 0;
   for (const a of pc.analise || []) {
     const re = new RegExp(`<li>(?:(?!</li>)[\\s\\S])*?${a.chave.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}[\\s\\S]*?</li>`);
@@ -71,12 +84,12 @@ async function aplicarPacote() {
   }
   msg("Gravando…");
   try {
-    await salvarConteudo("contratos");
+    if ((pc.contratos || []).length) await salvarConteudo("contratos");
     if (trocas) { if (AC.ligado) await gravarAnalise(html); $("#analiseCurada").innerHTML = html; }
-    registrar("Aplicou atualização", `Contratos: ${mud.join(", ")}; agenda: ${novosAg}; análise: ${trocas} trecho(s)`);
+    registrar("Aplicou atualização", `Contratos: ${mud.join(", ")}; agenda: ${novosAg}; respostas: ${nResp}; análise: ${trocas} trecho(s)`);
     try { sessionStorage.removeItem("farol.pacote"); } catch {}
     S.pacoteCod = ""; S.pacote = null; $("#bannerPacote").hidden = true;
-    render(); toast(`Atualização aplicada: ${mud.length} contrato(s)${novosAg ? `, agenda de assembleias atualizada` : ""} e ${trocas} trecho(s) da análise.`);
+    render(); toast(`Atualização aplicada: ${mud.length} contrato(s)${novosAg ? `, agenda de assembleias atualizada` : ""}${nResp ? `, ${nResp} alerta(s) com análise` : ""} e ${trocas} trecho(s) da análise.`);
   } catch (err) { S.contratos = antes; msg(mensagemErro(err)); }
 }
 
@@ -423,8 +436,9 @@ function linhaHist(h) {
 }
 function editorAcomp(a) {
   const e = S.acomp[a.chave] || {};
-  if (!podeEditar()) return `<div class="acomp somente-leitura"><div class="acomp-rodape"><span class="sit ${a.sit}">${SITUACOES[a.sit]}</span>${e.enviado ? `<span class="mini">enviado em ${dataBR(e.enviado)}</span>` : ""}${e.prazo ? `<span class="mini">prazo ${dataBR(e.prazo)}</span>` : ""}${linhaAging(e, a.sit)}</div>${e.resposta ? `<div class="orfa-txt">${esc(e.resposta)}</div>` : ""}${blocoLinks(a, e, false)}</div>`;
-  return `<div class="acomp">
+  const blocoAn = e.analise ? `<div class="acomp-analise"><b>Análise cruzada${e.analiseEm ? ` de ${dataBR(e.analiseEm)}` : ""}</b><p>${esc(e.analise)}</p></div>` : "";
+  if (!podeEditar()) return `${blocoAn}<div class="acomp somente-leitura"><div class="acomp-rodape"><span class="sit ${a.sit}">${SITUACOES[a.sit]}</span>${e.enviado ? `<span class="mini">enviado em ${dataBR(e.enviado)}</span>` : ""}${e.prazo ? `<span class="mini">prazo ${dataBR(e.prazo)}</span>` : ""}${linhaAging(e, a.sit)}</div>${e.resposta ? `<div class="orfa-txt">${esc(e.resposta)}</div>` : ""}${blocoLinks(a, e, false)}</div>`;
+  return `${blocoAn}<div class="acomp">
     <div class="acomp-campos">
       <label>Situação<select data-acomp="${a.chave}">${Object.entries(SITUACOES).map(([k, t]) => `<option value="${k}" ${a.sit === k ? "selected" : ""}>${t}</option>`).join("")}</select></label>
       <label>Enviado em<input type="date" data-campo="enviado" data-chave="${a.chave}" value="${esc(e.enviado || "")}"></label>
@@ -1339,7 +1353,11 @@ function blocoMesmaEmpresa(c) {
     return { mes: b.mes, devs, pagos, dev, pg, dif: r2(pg - dev), div: ds.filter((d) => rat.get(d).n > 1) };
   });
   const tot = (f) => r2(linhas.reduce((s2, l) => s2 + f(l), 0)), tDev = tot((l) => l.dev), tPg = tot((l) => l.pg), dif = r2(tPg - tDev);
-  const semPg = grupo.map((x, j) => linhas.filter((l) => l.devs[j] > 0 && !l.pagos[j]).map((l) => rotCurto(l.mes))).map((ms, j) => ms.length ? `${apelidoCt(grupo[j])}: sem pagamento em ${ms.join(", ")}` : "").filter(Boolean);
+  // competências sem mensalidade, contando a competência de cada parte (um boleto pode quitar meses atrasados)
+  const ultMesB = S.todos.at(-1)?.mes;
+  const semPg = grupo.map((x) => { const cob = new Set(S.todos.flatMap((b) => lancDoContrato(x, b).map((d) => refIso(d.ref) || b.mes)));
+    return S.todos.map((b) => b.mes).filter((m) => m !== ultMesB && ativoNoMes(x, m) && devidoNoMes(x, m) > 0 && !cob.has(m)).map(rotCurto); })
+    .map((ms, j) => ms.length ? `${apelidoCt(grupo[j])}: competência(s) sem mensalidade identificada: ${ms.join(", ")}` : "").filter(Boolean);
   const divs = linhas.flatMap((l) => l.div.map((d) => `${rotCurto(l.mes)}: boleto de ${brl(d.v)} = ${rat.get(d).como}`));
   return `<section class="mesma-emp"><div class="cab-secao"><span class="eyebrow">Mesma empresa</span><h3>${grupo.length} contratos com ${esc(c.forn)}: comparação conjunta com os balancetes</h3></div>
     <p class="small">Os balancetes lançam os pagamentos da empresa sem dizer a qual contrato pertencem. Por isso o site soma os contratos e confere o total pago no mês. Cada pagamento vai para o contrato cujo valor ele quita${divs.length ? "; os que quitam mais de um mês ou mais de um contrato são divididos pela combinação de mensalidades que explica o valor" : ""}.</p>
@@ -1733,7 +1751,7 @@ function explicarContrato(c0) {
     if (secA && trabalhaPara(c, secA)) txt = `De ${rotCurto(acima[0].mes)} a ${rotCurto(acima.at(-1).mes)}, a mensalidade paga ficou acima do contrato em ${acima.length} de ${depois.length} meses: em média ${brl(med)} contra ${brl(c.valor)} (+${pct(med / c.valor - 1)}), ${brl(semExpl)} no total. Nenhuma cláusula sustenta esse valor: o reajuste só vale a partir de ${aniv ? rotCurto(aniv) : "um ano de contrato"}, as assembleias e atas são cobradas à parte, e os honorários de êxito são pagos pelos inadimplentes. Como a ${c.forn} também é contratada da ${secA.forn} para cobrar os inadimplentes, trabalho pago com os encargos do devedor, o excedente pago pelo condomínio é indevido e, se for pela cobrança, foi pago em duplicidade.`;
     ach.push(["sem", secA && trabalhaPara(c, secA) ? "Valor acima do contrato: indevido" : "Valor acima do contrato", txt]);
   }
-  if (!c.filtro && !ehCumulativo(c) && c.valor) {
+  if (!c.filtro && !ehCumulativo(c) && c.valor && !irmaosCt(c).length) {
     const rec = itensRecorrentes(c.forn), perto = L.filter((d) => !ehParcela(d) && Math.abs(d.v - c.valor) <= c.valor * 0.15).length >= 2;
     if (rec.length && !perto) ach.unshift(["sem", "Valor cadastrado não confere com os pagamentos", `Nenhum pagamento que se repete todo mês a ${c.forn} fica perto de ${brl(c.valor)}. Os recorrentes são: ${rec.slice(0, 4).map((x) => `${x.item.toLowerCase()} (cerca de ${brl(x.med)} em ${x.n} meses)`).join("; ")}. A comparação usa “${(c.itemAuto || "").toLowerCase()}”, o mais próximo; confira o valor do contrato ou informe no cadastro qual histórico é a mensalidade.`]);
   }
