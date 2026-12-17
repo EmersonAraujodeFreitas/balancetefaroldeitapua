@@ -14,3 +14,10 @@ arq = os.path.join(os.path.dirname(d), 'data', 'balancetes.json')
 conteudo = 'window.__BASE_BALANCETES__ = ' + json.dumps(json.load(open(arq)), ensure_ascii=False) + ';\n' if os.path.exists(arq) else 'window.__BASE_BALANCETES__ = null;\n'
 open(os.path.join(d, 'base.js'), 'w').write(conteudo)
 print('ok', len(codigo))
+# carimba a versão nos scripts para o navegador não usar cópia antiga
+import time
+idx = os.path.join(os.path.dirname(d), 'index.html')
+h = open(idx).read()
+v = time.strftime('%Y%m%d%H%M')
+h = re.sub(r'(js/(?:app|base)\.js)(\?v=\d+)?"', lambda m: f'{m.group(1)}?v={v}"', h)
+open(idx, 'w').write(h)
